@@ -206,26 +206,41 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 def calculate_position(account_balance, risk_percentage, direction, leverage,
-                      win_probability, entry_price, stop_loss, take_profit):
-    """Calculate position size and metrics"""
+                      win_probability, entry_price, stop_loss, take_profit,
+                      trading_fee, slippage):
+    """Calculate position size and metrics including fees and slippage"""
     try:
         # Calculate risk amount
         risk_amount = account_balance * (risk_percentage / 100)
 
-        # Calculate price differences
-        if direction == "long":
-            stop_loss_distance = entry_price - stop_loss
-            take_profit_distance = take_profit - entry_price
-        else:  # short
-            stop_loss_distance = stop_loss - entry_price
-            take_profit_distance = entry_price - take_profit
+        # Apply slippage to entry and exit prices
+        slippage_decimal = slippage / 100
+        trading_fee_decimal = trading_fee / 100
 
-        # Calculate position size
+        if direction == "long":
+            # For long: entry price higher due to slippage, exit prices affected by slippage
+            effective_entry_price = entry_price * (1 + slippage_decimal)
+            effective_stop_loss = stop_loss * (1 - slippage_decimal)
+            effective_take_profit = take_profit * (1 - slippage_decimal)
+
+            stop_loss_distance = effective_entry_price - effective_stop_loss
+            take_profit_distance = effective_take_profit - effective_entry_price
+        else:  # short
+            # For short: entry price lower due to slippage, exit prices affected by slippage
+            effective_entry_price = entry_price * (1 - slippage_decimal)
+            effective_stop_loss = stop_loss * (1 + slippage_decimal)
+            effective_take_profit = take_profit * (1 + slippage_decimal)
+
+            stop_loss_distance = effective_stop_loss - effective_entry_price
+            take_profit_distance = effective_entry_price - effective_take_profit
+
+        # Calculate position size based on risk and effective stop loss distance
         risk_per_coin = stop_loss_distance
         position_size = risk_amount / risk_per_coin
 
-        # Calculate position value
+        # Calculate position value (using original entry price for margin calculation)
         position_value = position_size * entry_price
+        effective_position_value = position_size * effective_entry_price
 
         # Calculate margin required
         margin_required = position_value / leverage
@@ -234,34 +249,58 @@ def calculate_position(account_balance, risk_percentage, direction, leverage,
         if margin_required > account_balance:
             return None, "Insufficient balance for this position size with selected leverage"
 
-        # Calculate profit and loss
-        potential_profit = position_size * take_profit_distance
-        potential_loss = position_size * stop_loss_distance
+        # Calculate gross profit and loss (before fees)
+        gross_potential_profit = position_size * take_profit_distance
+        gross_potential_loss = position_size * stop_loss_distance
 
-        # Calculate risk/reward ratio
-        risk_reward_ratio = potential_profit / potential_loss
+        # Calculate trading fees
+        # Entry fee + Exit fee (on the full position value)
+        entry_fee = effective_position_value * trading_fee_decimal
+        exit_fee_on_profit = (position_size * effective_take_profit) * trading_fee_decimal
+        exit_fee_on_loss = (position_size * effective_stop_loss) * trading_fee_decimal
 
-        # Calculate expected value
+        # Net profit and loss (after fees)
+        net_potential_profit = gross_potential_profit - entry_fee - exit_fee_on_profit
+        net_potential_loss = gross_potential_loss + entry_fee + exit_fee_on_loss
+
+        # Calculate risk/reward ratio (after fees)
+        risk_reward_ratio = net_potential_profit / net_potential_loss if net_potential_loss > 0 else 0
+
+        # Calculate expected value (after fees)
         win_prob_decimal = win_probability / 100
         loss_prob = 1 - win_prob_decimal
-        expected_value = (win_prob_decimal * potential_profit) - (loss_prob * potential_loss)
+        expected_value = (win_prob_decimal * net_potential_profit) - (loss_prob * net_potential_loss)
+
+        # Calculate total fees for display
+        total_fees_profit_scenario = entry_fee + exit_fee_on_profit
+        total_fees_loss_scenario = entry_fee + exit_fee_on_loss
 
         return {
             "position_size": position_size,
             "position_value": position_value,
+            "effective_position_value": effective_position_value,
             "margin_required": margin_required,
             "risk_amount": risk_amount,
-            "potential_profit": potential_profit,
-            "potential_loss": potential_loss,
+            "effective_entry_price": effective_entry_price,
+            "effective_stop_loss": effective_stop_loss,
+            "effective_take_profit": effective_take_profit,
+            "gross_potential_profit": gross_potential_profit,
+            "gross_potential_loss": gross_potential_loss,
+            "net_potential_profit": net_potential_profit,
+            "net_potential_loss": net_potential_loss,
             "risk_reward_ratio": risk_reward_ratio,
-            "expected_value": expected_value
+            "expected_value": expected_value,
+            "total_fees_profit": total_fees_profit_scenario,
+            "total_fees_loss": total_fees_loss_scenario,
+            "entry_fee": entry_fee,
+            "slippage_cost": abs(effective_entry_price - entry_price) * position_size
         }, None
 
     except Exception as e:
         return None, str(e)
 
 def validate_inputs(account_balance, risk_percentage, asset, direction, leverage,
-                   entry_price, stop_loss, take_profit):
+                   entry_price, stop_loss, take_profit, trading_fee, slippage):
     """Validate all inputs"""
     errors = []
 
@@ -281,6 +320,10 @@ def validate_inputs(account_balance, risk_percentage, asset, direction, leverage
         errors.append("Stop loss must be greater than 0")
     if take_profit <= 0:
         errors.append("Take profit must be greater than 0")
+    if trading_fee < 0 or trading_fee > 5:
+        errors.append("Trading fee must be between 0% and 5%")
+    if slippage < 0 or slippage > 5:
+        errors.append("Slippage must be between 0% and 5%")
 
     # Direction-specific validations
     if direction == "long":
@@ -400,6 +443,32 @@ def main():
             format="%.2f"
         )
 
+        # Trading Costs Section
+        st.markdown("**Trading Costs**")
+
+        col_fee1, col_fee2 = st.columns(2)
+        with col_fee1:
+            trading_fee = st.number_input(
+                "Trading Fee (%)",
+                min_value=0.0,
+                max_value=5.0,
+                value=0.1,
+                step=0.01,
+                format="%.3f",
+                help="Total trading fees (maker + taker fees combined)"
+            )
+
+        with col_fee2:
+            slippage = st.number_input(
+                "Slippage (%)",
+                min_value=0.0,
+                max_value=5.0,
+                value=0.1,
+                step=0.01,
+                format="%.3f",
+                help="Expected price slippage on entry/exit"
+            )
+
         calculate_btn = st.button("🔄 Calculate Position", type="primary", use_container_width=True)
 
         st.markdown('</div>', unsafe_allow_html=True)
@@ -411,7 +480,8 @@ def main():
 
         # Validate inputs and calculate
         errors = validate_inputs(account_balance, risk_percentage, asset, direction,
-                                leverage, entry_price, stop_loss, take_profit)
+                                leverage, entry_price, stop_loss, take_profit,
+                                trading_fee, slippage)
 
         if not errors and (calculate_btn or all([account_balance > 0, asset, direction,
                                                 leverage > 0, entry_price > 0,
@@ -419,7 +489,8 @@ def main():
 
             results, error = calculate_position(
                 account_balance, risk_percentage, direction, leverage,
-                win_probability, entry_price, stop_loss, take_profit
+                win_probability, entry_price, stop_loss, take_profit,
+                trading_fee, slippage
             )
 
             if error:
@@ -439,28 +510,60 @@ def main():
                     <span class="result-value">${results['position_value']:,.2f}</span>
                 </div>
                 <div class="result-item">
+                    <span class="result-label">Effective Entry Price:</span>
+                    <span class="result-value">${results['effective_entry_price']:,.2f}</span>
+                </div>
+                <div class="result-item">
                     <span class="result-label">Risk Amount:</span>
                     <span class="result-value">${results['risk_amount']:,.2f}</span>
                 </div>
                 """, unsafe_allow_html=True)
                 st.markdown('</div>', unsafe_allow_html=True)
 
-                # Profit & Loss
+                # Trading Costs
                 st.markdown('<div class="result-group">', unsafe_allow_html=True)
-                st.markdown('<div class="result-group-title">Profit & Loss</div>', unsafe_allow_html=True)
+                st.markdown('<div class="result-group-title">Trading Costs</div>', unsafe_allow_html=True)
 
-                profit_class = "profit" if results['potential_profit'] >= 0 else "loss"
+                st.markdown(f"""
+                <div class="result-item">
+                    <span class="result-label">Slippage Cost:</span>
+                    <span class="result-value loss">${results['slippage_cost']:,.2f}</span>
+                </div>
+                <div class="result-item">
+                    <span class="result-label">Entry Fee:</span>
+                    <span class="result-value loss">${results['entry_fee']:,.2f}</span>
+                </div>
+                <div class="result-item">
+                    <span class="result-label">Total Fees (Win):</span>
+                    <span class="result-value loss">${results['total_fees_profit']:,.2f}</span>
+                </div>
+                <div class="result-item">
+                    <span class="result-label">Total Fees (Loss):</span>
+                    <span class="result-value loss">${results['total_fees_loss']:,.2f}</span>
+                </div>
+                """, unsafe_allow_html=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+
+                # Profit & Loss (Net)
+                st.markdown('<div class="result-group">', unsafe_allow_html=True)
+                st.markdown('<div class="result-group-title">Net Profit & Loss</div>', unsafe_allow_html=True)
+
+                profit_class = "profit" if results['net_potential_profit'] >= 0 else "loss"
                 loss_class = "loss"
                 ev_class = "profit" if results['expected_value'] >= 0 else "loss"
 
                 st.markdown(f"""
                 <div class="result-item">
-                    <span class="result-label">Potential Profit:</span>
-                    <span class="result-value {profit_class}">${results['potential_profit']:,.2f}</span>
+                    <span class="result-label">Gross Profit (Before Fees):</span>
+                    <span class="result-value">${results['gross_potential_profit']:,.2f}</span>
                 </div>
                 <div class="result-item">
-                    <span class="result-label">Potential Loss:</span>
-                    <span class="result-value {loss_class}">${results['potential_loss']:,.2f}</span>
+                    <span class="result-label">Net Profit (After Fees):</span>
+                    <span class="result-value {profit_class}">${results['net_potential_profit']:,.2f}</span>
+                </div>
+                <div class="result-item">
+                    <span class="result-label">Net Loss (After Fees):</span>
+                    <span class="result-value {loss_class}">${results['net_potential_loss']:,.2f}</span>
                 </div>
                 <div class="result-item">
                     <span class="result-label">Risk/Reward Ratio:</span>
